@@ -824,16 +824,54 @@ def ensure_session_from_access_token(
 
         normalized_expiry = _normalize_expiry_to_naive_utc(expiry)
 
-        # Try to recover refresh_token from the credential store on disk.
-        # Without this, expired access tokens cannot be refreshed and the
-        # server falls back to full re-authorization (see issue #426).
+        # Try to recover credentials from the on-disk credential store.
+        # This handles two cases:
+        # 1. Recovering the refresh_token so expired access tokens can be
+        #    refreshed instead of falling back to full re-auth (issue #426).
+        # 2. Race condition: if another request already refreshed this
+        #    account's token and saved fresh credentials to disk, prefer
+        #    those over building a new Credentials object with the stale
+        #    (expired) access token from the in-memory provider cache.
         refresh_token = None
         if email and not is_stateless_mode():
             try:
                 from auth.credential_store import get_credential_store
                 disk_creds = get_credential_store().get_credential(email)
-                if disk_creds and disk_creds.refresh_token:
-                    refresh_token = disk_creds.refresh_token
+                if disk_creds:
+                    if disk_creds.valid and disk_creds.token:
+                        # Disk has a fresh, valid credential (likely refreshed
+                        # by a concurrent request). Use it directly instead of
+                        # the stale access token from the provider cache.
+                        logger.debug(
+                            f"Using fresh disk credentials for {email} "
+                            f"(provider token was stale)"
+                        )
+                        credentials = disk_creds
+                        store_expiry = disk_creds.expiry
+                        # Store the fresh credential in the session cache
+                        if not is_external_oauth21_provider():
+                            try:
+                                store = get_oauth21_session_store()
+                                store.store_session(
+                                    user_email=email,
+                                    access_token=credentials.token,
+                                    refresh_token=credentials.refresh_token,
+                                    token_uri=credentials.token_uri,
+                                    client_id=credentials.client_id,
+                                    client_secret=credentials.client_secret,
+                                    scopes=credentials.scopes,
+                                    expiry=store_expiry,
+                                    session_id=f"google_{email}",
+                                    mcp_session_id=mcp_session_id,
+                                    issuer="https://accounts.google.com",
+                                )
+                            except Exception as exc:  # pragma: no cover
+                                logger.debug(
+                                    f"Failed to cache fresh disk creds for {email}: {exc}"
+                                )
+                        return credentials
+                    elif disk_creds.refresh_token:
+                        refresh_token = disk_creds.refresh_token
             except Exception:  # pragma: no cover - defensive
                 pass
 
@@ -892,9 +930,19 @@ def get_credentials_from_token(
         # If we have user_email, try to get credentials from store
         if user_email:
             credentials = store.get_credentials(user_email)
-            if credentials and credentials.token == access_token:
-                logger.debug(f"Found matching credentials from store for {user_email}")
-                return credentials
+            if credentials:
+                if credentials.token == access_token:
+                    logger.debug(f"Found matching credentials from store for {user_email}")
+                    return credentials
+                elif credentials.valid:
+                    # Token was refreshed by a concurrent request — the stored
+                    # credential has a newer (valid) access token.  Use it
+                    # instead of proceeding with the stale bearer token.
+                    logger.debug(
+                        f"Store has refreshed credentials for {user_email} "
+                        f"(passed token is stale)"
+                    )
+                    return credentials
 
         # If the FastMCP provider is managing tokens, sync from provider storage
         if _auth_provider:
