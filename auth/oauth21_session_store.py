@@ -751,6 +751,22 @@ def _resolve_client_credentials() -> Tuple[Optional[str], Optional[str]]:
     return client_id, client_secret
 
 
+def _get_disk_credentials(email: str) -> Optional[Credentials]:
+    """Best-effort lookup of cached credentials from the on-disk credential store.
+
+    Returns the stored Credentials for *email*, or ``None`` if the lookup
+    fails for any reason (missing file, corrupt JSON, import error, etc.).
+    Failures are logged at DEBUG level so they are visible in verbose logs
+    without disrupting normal operation.
+    """
+    try:
+        from auth.credential_store import get_credential_store
+        return get_credential_store().get_credential(email)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug(f"Disk credential lookup failed for {email}: {exc}")
+        return None
+
+
 def _build_credentials_from_provider(
     access_token: AccessToken,
 ) -> Optional[Credentials]:
@@ -819,33 +835,29 @@ def ensure_session_from_access_token(
     # always persists the refresh_token and may even have a fresh access
     # token from a concurrent refresh.
     if credentials is not None and credentials.expired and email and not is_stateless_mode():
-        try:
-            from auth.credential_store import get_credential_store
-            disk_creds = get_credential_store().get_credential(email)
-            if disk_creds:
-                if disk_creds.valid and disk_creds.token:
-                    logger.debug(
-                        f"Provider credentials expired for {email}, "
-                        f"using fresh disk credentials"
-                    )
-                    credentials = disk_creds
-                elif disk_creds.refresh_token and not credentials.refresh_token:
-                    # At least recover the refresh_token so the caller
-                    # can still perform a token refresh.
-                    logger.debug(
-                        f"Recovering refresh_token from disk for {email}"
-                    )
-                    credentials = Credentials(
-                        token=credentials.token,
-                        refresh_token=disk_creds.refresh_token,
-                        token_uri=credentials.token_uri,
-                        client_id=credentials.client_id,
-                        client_secret=credentials.client_secret,
-                        scopes=credentials.scopes,
-                        expiry=credentials.expiry,
-                    )
-        except Exception:  # pragma: no cover - defensive
-            pass
+        disk_creds = _get_disk_credentials(email)
+        if disk_creds:
+            if disk_creds.valid and disk_creds.token:
+                logger.debug(
+                    f"Provider credentials expired for {email}, "
+                    f"using fresh disk credentials"
+                )
+                credentials = disk_creds
+            elif disk_creds.refresh_token and not credentials.refresh_token:
+                # At least recover the refresh_token so the caller
+                # can still perform a token refresh.
+                logger.debug(
+                    f"Recovering refresh_token from disk for {email}"
+                )
+                credentials = Credentials(
+                    token=credentials.token,
+                    refresh_token=disk_creds.refresh_token,
+                    token_uri=credentials.token_uri,
+                    client_id=credentials.client_id,
+                    client_secret=credentials.client_secret,
+                    scopes=credentials.scopes,
+                    expiry=credentials.expiry,
+                )
 
     if credentials is None:
         client_id, client_secret = _resolve_client_credentials()
@@ -869,46 +881,42 @@ def ensure_session_from_access_token(
         #    (expired) access token from the in-memory provider cache.
         refresh_token = None
         if email and not is_stateless_mode():
-            try:
-                from auth.credential_store import get_credential_store
-                disk_creds = get_credential_store().get_credential(email)
-                if disk_creds:
-                    if disk_creds.valid and disk_creds.token:
-                        # Disk has a fresh, valid credential (likely refreshed
-                        # by a concurrent request). Use it directly instead of
-                        # the stale access token from the provider cache.
-                        logger.debug(
-                            f"Using fresh disk credentials for {email} "
-                            f"(provider token was stale)"
-                        )
-                        credentials = disk_creds
-                        store_expiry = disk_creds.expiry
-                        # Store the fresh credential in the session cache
-                        if not is_external_oauth21_provider():
-                            try:
-                                store = get_oauth21_session_store()
-                                store.store_session(
-                                    user_email=email,
-                                    access_token=credentials.token,
-                                    refresh_token=credentials.refresh_token,
-                                    token_uri=credentials.token_uri,
-                                    client_id=credentials.client_id,
-                                    client_secret=credentials.client_secret,
-                                    scopes=credentials.scopes,
-                                    expiry=store_expiry,
-                                    session_id=f"google_{email}",
-                                    mcp_session_id=mcp_session_id,
-                                    issuer="https://accounts.google.com",
-                                )
-                            except Exception as exc:  # pragma: no cover
-                                logger.debug(
-                                    f"Failed to cache fresh disk creds for {email}: {exc}"
-                                )
-                        return credentials
-                    elif disk_creds.refresh_token:
-                        refresh_token = disk_creds.refresh_token
-            except Exception:  # pragma: no cover - defensive
-                pass
+            disk_creds = _get_disk_credentials(email)
+            if disk_creds:
+                if disk_creds.valid and disk_creds.token:
+                    # Disk has a fresh, valid credential (likely refreshed
+                    # by a concurrent request). Use it directly instead of
+                    # the stale access token from the provider cache.
+                    logger.debug(
+                        f"Using fresh disk credentials for {email} "
+                        f"(provider token was stale)"
+                    )
+                    credentials = disk_creds
+                    store_expiry = disk_creds.expiry
+                    # Store the fresh credential in the session cache
+                    if not is_external_oauth21_provider():
+                        try:
+                            store = get_oauth21_session_store()
+                            store.store_session(
+                                user_email=email,
+                                access_token=credentials.token,
+                                refresh_token=credentials.refresh_token,
+                                token_uri=credentials.token_uri,
+                                client_id=credentials.client_id,
+                                client_secret=credentials.client_secret,
+                                scopes=credentials.scopes,
+                                expiry=store_expiry,
+                                session_id=f"google_{email}",
+                                mcp_session_id=mcp_session_id,
+                                issuer="https://accounts.google.com",
+                            )
+                        except Exception as exc:  # pragma: no cover
+                            logger.debug(
+                                f"Failed to cache fresh disk creds for {email}: {exc}"
+                            )
+                    return credentials
+                elif disk_creds.refresh_token:
+                    refresh_token = disk_creds.refresh_token
 
         credentials = Credentials(
             token=access_token.token,
