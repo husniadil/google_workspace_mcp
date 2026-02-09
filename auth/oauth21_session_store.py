@@ -823,9 +823,23 @@ def ensure_session_from_access_token(
                 expiry = None
 
         normalized_expiry = _normalize_expiry_to_naive_utc(expiry)
+
+        # Try to recover refresh_token from the credential store on disk.
+        # Without this, expired access tokens cannot be refreshed and the
+        # server falls back to full re-authorization (see issue #426).
+        refresh_token = None
+        if email and not is_stateless_mode():
+            try:
+                from auth.credential_store import get_credential_store
+                disk_creds = get_credential_store().get_credential(email)
+                if disk_creds and disk_creds.refresh_token:
+                    refresh_token = disk_creds.refresh_token
+            except Exception:  # pragma: no cover - defensive
+                pass
+
         credentials = Credentials(
             token=access_token.token,
-            refresh_token=None,
+            refresh_token=refresh_token,
             token_uri="https://oauth2.googleapis.com/token",
             client_id=client_id,
             client_secret=client_secret,
