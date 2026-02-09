@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 from fastmcp.server.auth import AccessToken
 from google.oauth2.credentials import Credentials
-from auth.oauth_config import is_external_oauth21_provider
+from auth.oauth_config import is_external_oauth21_provider, is_stateless_mode
 
 logger = logging.getLogger(__name__)
 
