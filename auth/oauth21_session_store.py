@@ -812,6 +812,41 @@ def ensure_session_from_access_token(
     credentials = _build_credentials_from_provider(access_token)
     store_expiry: Optional[datetime] = None
 
+    # If the provider returned credentials but they are expired, try to
+    # recover from disk.  The provider cache often lacks the refresh_token
+    # (it maps access→refresh only when it issued the token itself), so the
+    # returned Credentials cannot auto-refresh.  The on-disk store, however,
+    # always persists the refresh_token and may even have a fresh access
+    # token from a concurrent refresh.
+    if credentials is not None and credentials.expired and email and not is_stateless_mode():
+        try:
+            from auth.credential_store import get_credential_store
+            disk_creds = get_credential_store().get_credential(email)
+            if disk_creds:
+                if disk_creds.valid and disk_creds.token:
+                    logger.debug(
+                        f"Provider credentials expired for {email}, "
+                        f"using fresh disk credentials"
+                    )
+                    credentials = disk_creds
+                elif disk_creds.refresh_token and not credentials.refresh_token:
+                    # At least recover the refresh_token so the caller
+                    # can still perform a token refresh.
+                    logger.debug(
+                        f"Recovering refresh_token from disk for {email}"
+                    )
+                    credentials = Credentials(
+                        token=credentials.token,
+                        refresh_token=disk_creds.refresh_token,
+                        token_uri=credentials.token_uri,
+                        client_id=credentials.client_id,
+                        client_secret=credentials.client_secret,
+                        scopes=credentials.scopes,
+                        expiry=credentials.expiry,
+                    )
+        except Exception:  # pragma: no cover - defensive
+            pass
+
     if credentials is None:
         client_id, client_secret = _resolve_client_credentials()
         expiry = None
